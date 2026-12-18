@@ -57,10 +57,86 @@ fn ints_become_floats_only_for_float_parameters() {
 }
 
 #[test]
+fn big_ints_go_in_exact() {
+    let src = "def main(x):\n    return [x, x + 1, type(x)]\n";
+    for (n, next) in [
+        ("1180591620717411303425", "1180591620717411303426"),
+        ("-1180591620717411303425", "-1180591620717411303424"),
+        ("18446744073709551615", "18446744073709551616"),
+        ("9223372036854775807", "9223372036854775808"),
+    ] {
+        let j = eval_raw(src, &format!(r#"{{"inputs": {{"x": {n}}}}}"#));
+        assert_eq!(j["ok"], true, "{j}");
+        assert_eq!(j["value"].to_string(), format!(r#"[{n},{next},"int"]"#));
+    }
+    // Inside containers too.
+    let j = eval_raw("def main(x):\n    return x\n", r#"{"inputs": {"x": {"a": [1180591620717411303424]}}}"#);
+    assert_eq!(j["value"].to_string(), r#"{"a":[1180591620717411303424]}"#);
+}
+
+#[test]
+fn exponents_are_floats_and_huge_floats_are_refused() {
+    let j = eval_raw("def main(x):\n    return [x, type(x)]\n", r#"{"inputs": {"x": 1e2}}"#);
+    assert_eq!(j["value"].to_string(), r#"[100.0,"float"]"#);
+
+    let j = eval_raw("def main(x):\n    return x\n", r#"{"inputs": {"x": [1, 1e400]}}"#);
+    assert_eq!(j["kind"], "request", "{j}");
+    let error = j["error"].as_str().unwrap();
+    assert!(error.contains("input `x`: 1e+400 at \"/1\" is too big for a float"), "{j}");
+}
+
+#[test]
+fn ints_become_floats_where_annotations_ask() {
+    let src = "def main(a: list[float], b: dict[str, float], c: float | None, d: list[list[float]],\n         \
+               e: list[int], f: None | float, g: dict[str, list[float]], h: list):\n    \
+               return [a, b, c, d, e, f, g, h]\n";
+    let inputs = r#"{"a": [1, 2.5], "b": {"x": 1}, "c": 3, "d": [[1], [2, 3]], "e": [1, 2], "f": null, "g": {"k": [4]}, "h": [5]}"#;
+    let j = eval_raw(src, &format!(r#"{{"inputs": {inputs}}}"#));
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["value"].to_string(), r#"[[1.0,2.5],{"x":1.0},3.0,[[1.0],[2.0,3.0]],[1,2],null,{"k":[4.0]},[5]]"#);
+
+    // starlark-rust checks a **kwargs annotation against the whole dict. It
+    // covers the inputs main doesn't name, and only those.
+    let src = "def main(n, m: int, **kw: dict[str, float]):\n    return [n, m, kw]\n";
+    let j = eval(src, json!({ "inputs": { "n": 2, "m": 3, "a": 1, "b": 2.5 } }));
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["value"].to_string(), r#"[2,3,{"a":1.0,"b":2.5}]"#);
+
+    // A big int for a float parameter is a float.
+    let j = eval_raw("def main(x: float):\n    return x\n", r#"{"inputs": {"x": 1180591620717411303424}}"#);
+    assert_eq!(j["value"].as_f64(), Some(1180591620717411303424.0), "{j}");
+}
+
+#[test]
 fn nan_and_inf_become_null() {
     let j = eval("def main():\n    return [float(\"nan\"), float(\"inf\"), -float(\"inf\"), 1.5]\n", json!({}));
     assert_eq!(j["ok"], true, "{j}");
     assert_eq!(j["value"], json!([null, null, null, 1.5]));
+}
+
+#[test]
+fn strict_refuses_nan_inf_and_int_keys() {
+    for src in ["def main():\n    return {\"x\": [1.5, float(\"nan\")]}\n", "def main():\n    return {\"x\": [1.5, -float(\"inf\")]}\n"] {
+        assert_eq!(eval(src, json!({ "strict": false }))["value"], json!({ "x": [1.5, null] }));
+        let j = eval(src, json!({ "strict": true }));
+        assert_eq!(j["kind"], "result", "{j}");
+        assert!(j["error"].as_str().unwrap().contains(r#""/x/1""#), "{j}");
+    }
+
+    let src = "def main():\n    return {\"k\": {1: \"one\"}}\n";
+    assert_eq!(eval(src, json!({}))["value"], json!({ "k": { "1": "one" } }));
+    let j = eval(src, json!({ "strict": true }));
+    assert_eq!(j["kind"], "result", "{j}");
+    assert!(j["error"].as_str().unwrap().contains(r#""/k""#), "{j}");
+
+    assert_eq!(eval(src, json!({ "strict": 1 }))["kind"], "request");
+}
+
+#[test]
+fn an_int_key_and_its_string_are_one_key_in_json() {
+    let j = eval("def main():\n    return {1: \"a\", \"1\": \"b\"}\n", json!({}));
+    assert_eq!(j["kind"], "result", "{j}");
+    assert!(j["error"].as_str().unwrap().contains("both"), "{j}");
 }
 
 #[test]

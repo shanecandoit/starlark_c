@@ -67,7 +67,7 @@ const FEATURES: &str = if cfg!(feature = "table") { " +table" } else { "" };
 const CODE_FILENAME: &str = "code.star";
 
 /// The request's top-level keys.
-const REQUEST_KEYS: &[&str] = &["inputs", "tables", "libs", "limits"];
+const REQUEST_KEYS: &[&str] = &["inputs", "tables", "libs", "limits", "strict"];
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -310,7 +310,8 @@ fn run(source: &str, request: &str) -> RunOutput {
         let request: J = serde_json::from_str(request).map_err(|e| fail("request", format!("request JSON: {e}")))?;
         let request = request.as_object().ok_or_else(|| fail("request", "the request must be a JSON object"))?;
         if let Some(key) = request.keys().find(|k| !REQUEST_KEYS.contains(&k.as_str())) {
-            return Err(fail("request", format!("unknown request key `{key}`: expected inputs, tables, libs or limits")));
+            let expected = REQUEST_KEYS.join(", ");
+            return Err(fail("request", format!("unknown request key `{key}`: expected one of {expected}")));
         }
         let empty = Map::new();
         let inputs = object(request, "inputs", &empty)?;
@@ -322,9 +323,14 @@ fn run(source: &str, request: &str) -> RunOutput {
             return Err(fail("request", "`tables` needs the Table API, which this build doesn't have (Cargo feature `table`)"));
         }
         limits = Limits::from_request(request.get("limits")).map_err(|e| fail("request", e))?;
+        let strict = match request.get("strict") {
+            None => false,
+            Some(J::Bool(b)) => *b,
+            Some(_) => return Err(fail("request", "`strict` must be true or false")),
+        };
 
         let ast = AstModule::parse(CODE_FILENAME, source.to_owned(), &check::dialect()).map_err(|e| fail("parse", e))?;
-        let float_params = check::float_params(&ast);
+        let hints = check::input_hints(&ast);
         let mut done = HashMap::new();
         load_libs(&ast, libs, limits, &mut Vec::new(), &mut done)?;
         let modules: HashMap<&str, &FrozenModule> = done.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -347,13 +353,8 @@ fn run(source: &str, request: &str) -> RunOutput {
                     let heap = module.heap();
                     let mut args: Vec<(&str, Value)> = Vec::new();
                     for (name, v) in inputs {
-                        let v = match v {
-                            // JSON writers like Lua's and JavaScript's write 100.0 as 100.
-                            J::Number(n) if float_params.contains(name) => heap.alloc(
-                                n.as_f64().ok_or_else(|| fail("request", format!("input `{name}`: {n} is not a float")))?,
-                            ),
-                            _ => heap.alloc(v),
-                        };
+                        let v = json::from_json(v, hints.get(name), heap, &mut String::new())
+                            .map_err(|e| fail("request", format!("input `{name}`: {e}")))?;
                         args.push((name.as_str(), v));
                     }
                     #[cfg(feature = "table")]
@@ -361,7 +362,7 @@ fn run(source: &str, request: &str) -> RunOutput {
                         args.push((name, heap.alloc(TableV::input(name))));
                     }
                     let ret = eval.eval_function(main, &[], &args).map_err(|e| fail(watch.kind(&eval), e))?;
-                    success(ret).map_err(|e| fail("result", e))
+                    success(ret, strict).map_err(|e| fail("result", e))
                 })();
                 ticks = eval.get_total_tick_count();
                 #[cfg(feature = "table")]
@@ -398,8 +399,8 @@ fn run(source: &str, request: &str) -> RunOutput {
 }
 
 /// The result of a run whose `main` returned `ret`.
-fn success(ret: Value) -> anyhow::Result<J> {
-    let converted = json::to_json(ret)?;
+fn success(ret: Value, strict: bool) -> anyhow::Result<J> {
+    let converted = json::to_json(ret, strict)?;
     #[allow(unused_mut)]
     let mut j = json!({ "ok": true, "value": converted.value });
     #[cfg(feature = "table")]

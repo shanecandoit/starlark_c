@@ -3,7 +3,9 @@
  *
  * A script and a JSON request go in, and JSON comes out. The script's `main`
  * is called with the request's inputs, and whatever it returns comes back as
- * JSON. Calls only go from your program into this library, never back.
+ * JSON. Calls only go from your program into this library, never back. Link
+ * the static library, or load the shared one (starlark_c.dll,
+ * libstarlark_c.so, libstarlark_c.dylib) from any language with a C FFI.
  *
  * Every function takes and returns UTF-8, NUL-terminated strings. Results are
  * JSON objects with "ok": true or false. On false they also have:
@@ -12,7 +14,7 @@
  *   "error"  the message, with a source snippet where there is one
  *
  * Values cross as plain JSON. Ints and floats stay apart (3 vs 3.0), and ints
- * come out exact at any size. See README.md for the edge cases.
+ * are exact at any size, both ways. See README.md for the edge cases.
  *
  * Thread safety: every function can be called from any thread. A run may be
  * used by one thread at a time.
@@ -75,11 +77,15 @@ char *slc_check(const char *source);
  *    "tables": ["orders"],                         (Table API only)
  *    "libs":   {"lib:name": "source", ...},
  *    "limits": {"ticks": 10000000, "heap_bytes": 268435456,
- *               "call_depth": 200, "timeout_ms": 10000}}
+ *               "call_depth": 200, "timeout_ms": 10000},
+ *    "strict": false}
  *
- * Inputs are passed to main by name. A JSON int passed to a parameter
- * annotated `float` becomes a float. Every key is optional; the limits shown
- * are the defaults. A tick is one function call or one loop iteration.
+ * Inputs are passed to main by name. A JSON int becomes a float where main's
+ * annotation asks for one: `float`, `float | None`, `list[float]`,
+ * `dict[str, float]`, nested to any depth. Every key is optional; the limits
+ * shown are the defaults. A tick is one function call or one loop iteration.
+ * With "strict": true, NaN, inf and int dict keys in main's result are
+ * "result" errors instead of null and strings.
  *
  *   {"ok": true, "value": whatever main returned,
  *    "log": print() output, "ticks": n,

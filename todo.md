@@ -1,24 +1,27 @@
 # starlark_c 0.2.0: script + JSON in, JSON out
 
 The general library takes a script and a JSON request and returns JSON. The
-Table API that TestBench uses becomes an optional Cargo feature, `table`.
+Table API becomes an optional Cargo feature, `table`.
 
 ## Decisions for v1
 
 - `main` gets plain JSON inputs and returns any JSON value. No tags.
-- A JSON int passed to a parameter annotated exactly `float` becomes a float.
-  Other ints stay ints. Turning every int into a float would break `int`
-  parameters, `range(n)` and indexing.
-- NaN and inf in the result become `null`. A strict flag can come later.
+- A JSON int becomes a float where main's annotation asks for one (`float`,
+  `float | None`, `list[float]`, `dict[str, float]`, nested). Other ints stay
+  ints. Turning every int into a float would break `int` parameters,
+  `range(n)` and indexing.
+- NaN and inf in the result become `null`. `"strict": true` makes them errors.
 - Tuples become arrays and structs become objects.
-- Int dict keys become strings (`{1: 2}` → `{"1": 2}`). Other non-string keys
-  are an error.
+- Int dict keys become strings (`{1: 2}` → `{"1": 2}`), except with `strict`,
+  or when the string is a key too. Other non-string keys are an error.
 - Results nested more than 100 lists or dicts deep (or that contain
   themselves) are an error. That stays under JSON parsers' limits (serde_json
   reads 127 levels) and keeps serialization from overflowing the stack.
 - One `ok`/`value`/`log` result object for every language.
 - Prefix `wb_sl_` → `slc_`, `WbRun` → `SlcRun`.
-- `table` is off by default. TestBench builds with `--features table`.
+- `table` is off by default.
+- Both a shared library (cdylib) and a static library. The shared one is the
+  easy path for Python, Node and LuaJIT, and needs no system libraries listed.
 
 ## 1. Cargo.toml
 
@@ -26,6 +29,10 @@ Table API that TestBench uses becomes an optional Cargo feature, `table`.
 - [x] Remove the LuaJIT wording from the comment
 - [x] Say that `starlark` is the starlark-rust crate
 - [x] `[features] table = []`, off by default
+- [x] `cdylib` next to `staticlib` and `rlib`
+- [x] `license`, `repository`, `description`, `keywords`, `categories`
+- [x] `rust-version` 1.88, not 1.85: home 0.5.12 and postcard 1.2.0 in
+      Cargo.lock need 1.88
 
 ## 2. Core: plain JSON
 
@@ -72,22 +79,35 @@ Table API that TestBench uses becomes an optional Cargo feature, `table`.
 
 - [x] smoke.c: one `slc_eval` with plain JSON, one `slc_run` + `slc_call`, one parse error
 - [x] smoke.sh: build with `--features table`
-- [ ] smoke.sh: get the system libraries from `cargo rustc --print native-static-libs`
-      (careful: it prints nothing when cargo thinks the build is fresh)
-- [ ] smoke.sh: use the machine's own target on Linux and macOS
+- [x] smoke.sh: get the system libraries from `cargo rustc --print native-static-libs`
+      (saved for runs where cargo doesn't print them; cargo 1.91 does)
+- [x] smoke.sh: use the machine's own target on Linux and macOS
 - [x] smoke.sh: `-std=c99 -pedantic -Werror`, and compile the header as C++
-- [ ] When TestBench's CMake links the library, add a ctest there too
+- [x] smoke.sh: link the shared library too, and run the Python example
+- [x] smoke.c: works with and without `table`; smoke.sh takes Cargo flags
 
 ## 7. Docs
 
 - [x] include/starlark_c.h: the general API first, then a Table section
 - [x] README.md: lead with script + JSON; Table API as an optional section; JSON edge cases
-- [ ] TestBench spec.md §5.1: new request/result shape; tags only in plans and `map_rows` rows
+- [x] README.md: quick start for Python, C and LuaJIT with the shared library
+- [x] examples/python/starlark_c.py: the shared library from `ctypes`
+
+## 8. Release
+
+- [x] LICENSE: Apache-2.0, like starlark-rust
+- [x] CI: `cargo test` with and without `table`, and smoke.sh, on Linux, macOS
+      and Windows (MinGW); `cargo check` on Rust 1.88
+- [x] .gitattributes: `*.sh` keeps LF, so bash runs it from a Windows checkout
+- [ ] Commit, push, see CI pass, then tag `v0.2.0`
 
 ## Later
 
-- [ ] Strict flag: NaN/inf and non-string keys as errors instead of `null` and strings
-- [ ] Ints beyond 64 bits as inputs: they arrive as floats today (starlark-rust
-      tries `as_f64` before its big-int branch). Pass them exactly.
-- [ ] Int → float inside `list[float]` and `dict[str, float]` parameters
-- [ ] Before a public release: LICENSE (starlark-rust is Apache-2.0), move out of `vendor/`
+- [x] Strict flag: NaN/inf and int keys as errors instead of `null` and strings
+- [x] Ints beyond 64 bits as inputs: json.rs converts inputs itself, so they
+      stay exact (starlark-rust's own conversion tries `as_f64` first)
+- [x] Int → float inside `list[float]` and `dict[str, float]` parameters
+- [x] LICENSE; the library is its own repo now
+- [ ] LTO: `cargo build` skips it, because Cargo runs LTO only when every crate
+      type allows it and `rlib` doesn't. Drop `lto = true`, or move the tests
+      into the crate so it needs no `rlib`, and measure what LTO buys.

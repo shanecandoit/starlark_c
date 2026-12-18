@@ -1360,6 +1360,7 @@ dependencies = [
  "allocative",
  "anyhow",
  "derive_more",
+ "num-bigint",
  "serde_json",
  "starlark",
  "starlark_syntax",

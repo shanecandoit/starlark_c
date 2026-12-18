@@ -1,4 +1,4 @@
-//! The Table API (Cargo feature `table`), driven the way TestBench drives it:
+//! The Table API (Cargo feature `table`), driven the way a host's engine drives it:
 //! inputs named in `tables` arrive as handles, and Tables come back as plans.
 
 #![cfg(feature = "table")]

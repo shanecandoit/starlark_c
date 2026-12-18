@@ -13,18 +13,28 @@
 name = "starlark_c"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85" # starlark 0.14 is a Rust 2024-edition crate
+# starlark 0.14 needs 1.85 (Rust 2024 edition). Two crates Cargo.lock pins
+# under it, home 0.5.12 and postcard 1.2.0, need 1.88.
+rust-version = "1.88"
+description = "Starlark (starlark-rust) behind a small C API: a script and JSON in, JSON out"
+license = "Apache-2.0"
+repository = "https://github.com/shanecandoit/starlark_c"
+readme = "README.md"
+keywords = ["starlark", "ffi", "c-api", "scripting", "json"]
+categories = ["api-bindings", "development-tools::ffi"]
 publish = false
 
 [lib]
-# staticlib: linked into the host program.
+# cdylib: a shared library (.dll, .so, .dylib) for Python's ctypes, Node,
+#         LuaJIT's ffi.load, or a C program that links it dynamically.
+# staticlib: linked into a C program, with the system libraries Rust needs.
 # rlib: lets `cargo test` call the C API from Rust.
-crate-type = ["staticlib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 default = []
 # The Table API: input tables arrive as handles, and Tables in main's result
-# come back as plans for the host to execute. TestBench builds with it.
+# come back as plans for the host to execute.
 table = []
 
 [dependencies]
@@ -33,12 +43,18 @@ starlark_syntax = "=0.14.2"
 allocative = "0.3.6"
 anyhow = "1"
 derive_more = { version = "1", features = ["display"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# BigInt: inputs beyond 64 bits stay exact ints.
+num-bigint = "0.4.6"
+# arbitrary_precision keeps numbers as written, so ints beyond 64 bits
+# survive parsing. (starlark turns it on too.)
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
 [profile.release]
 # A panic must be caught at the C boundary (catch_unwind), never abort the app.
 panic = "unwind"
-# Smaller and faster: whole-program optimization across starlark and its
-# dependencies. Slower to build.
+# Whole-program optimization across starlark and its dependencies. Cargo
+# runs it only when every crate type allows it, and rlib doesn't, so a plain
+# `cargo build` skips it. To get it, build one crate type:
+#   cargo rustc --release --lib --crate-type cdylib     (or staticlib)
 lto = true
 codegen-units = 1

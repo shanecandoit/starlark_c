@@ -2,6 +2,8 @@
 //! `main`, the libraries it loads, and the `size` metric (and `literals` with
 //! the `table` feature).
 
+use std::collections::HashMap;
+
 use serde_json::Value as J;
 use serde_json::json;
 use starlark::syntax::AstModule;
@@ -10,13 +12,16 @@ use starlark::syntax::DialectTypes;
 use starlark_syntax::codemap::CodeMap;
 use starlark_syntax::lexer::Lexer;
 use starlark_syntax::lexer::Token;
-#[cfg(feature = "table")]
 use starlark_syntax::syntax::ast::AstExpr;
+use starlark_syntax::syntax::ast::AstNoPayload;
 use starlark_syntax::syntax::ast::AstStmt;
-#[cfg(feature = "table")]
+use starlark_syntax::syntax::ast::BinOp;
+use starlark_syntax::syntax::ast::DefP;
 use starlark_syntax::syntax::ast::ExprP;
 use starlark_syntax::syntax::ast::ParameterP;
 use starlark_syntax::syntax::ast::StmtP;
+
+use crate::json::Hint;
 
 /// The language: standard Starlark plus type annotations, `load`, and
 /// f-strings.
@@ -49,53 +54,98 @@ pub fn check(filename: &str, source: &str) -> J {
     j
 }
 
-/// The names of main's parameters annotated exactly `float`. A JSON int
-/// passed to one of them becomes a float, because many JSON writers (Lua,
-/// JavaScript) write 100.0 as 100.
-pub fn float_params(ast: &AstModule) -> Vec<String> {
-    let sig = main_signature(ast);
-    let Some(params) = sig["params"].as_array() else { return Vec::new() };
-    params
-        .iter()
-        .filter(|p| p["type"] == "float")
-        .filter_map(|p| p["name"].as_str().map(str::to_owned))
-        .collect()
+/// The top-level `def main`, if there is one.
+fn main_def(ast: &AstModule) -> Option<&DefP<AstNoPayload>> {
+    let top: Vec<&AstStmt> = match &ast.statement().node {
+        StmtP::Statements(stmts) => stmts.iter().collect(),
+        _ => vec![ast.statement()],
+    };
+    top.into_iter().find_map(|stmt| match &stmt.node {
+        StmtP::Def(def) if def.name.node.ident == "main" => Some(def),
+        _ => None,
+    })
 }
 
 /// `main`'s parameters and their annotations, as written. Null if the module
 /// has no top-level `main` (a library).
 fn main_signature(ast: &AstModule) -> J {
-    let top: Vec<&AstStmt> = match &ast.statement().node {
-        StmtP::Statements(stmts) => stmts.iter().collect(),
-        _ => vec![ast.statement()],
-    };
+    let Some(def) = main_def(ast) else { return J::Null };
     let text = |span| ast.file_span(span).source_span().to_owned();
-    for stmt in top {
-        let StmtP::Def(def) = &stmt.node else { continue };
-        if def.name.node.ident != "main" {
-            continue;
-        }
-        let mut params = Vec::new();
-        for p in &def.params {
-            let (kind, name, ty, has_default) = match &p.node {
-                ParameterP::Normal(name, ty, default) => ("normal", name, ty, default.is_some()),
-                ParameterP::Args(name, ty) => ("args", name, ty, false),
-                ParameterP::KwArgs(name, ty) => ("kwargs", name, ty, false),
-                ParameterP::Slash | ParameterP::NoArgs => continue,
-            };
-            params.push(json!({
-                "name": name.node.ident,
-                "kind": kind,
-                "type": ty.as_ref().map(|t| text(t.span)),
-                "default": has_default,
-            }));
-        }
-        return json!({
-            "params": params,
-            "returns": def.return_type.as_ref().map(|t| text(t.span)),
-        });
+    let mut params = Vec::new();
+    for p in &def.params {
+        let (kind, name, ty, has_default) = match &p.node {
+            ParameterP::Normal(name, ty, default) => ("normal", name, ty, default.is_some()),
+            ParameterP::Args(name, ty) => ("args", name, ty, false),
+            ParameterP::KwArgs(name, ty) => ("kwargs", name, ty, false),
+            ParameterP::Slash | ParameterP::NoArgs => continue,
+        };
+        params.push(json!({
+            "name": name.node.ident,
+            "kind": kind,
+            "type": ty.as_ref().map(|t| text(t.span)),
+            "default": has_default,
+        }));
     }
-    J::Null
+    json!({
+        "params": params,
+        "returns": def.return_type.as_ref().map(|t| text(t.span)),
+    })
+}
+
+/// How to read each of main's inputs, from main's annotations.
+#[derive(Default)]
+pub struct InputHints {
+    /// Every named parameter, annotated or not.
+    pub named: HashMap<String, Hint>,
+    /// For the other inputs, which land in `**kwargs`. starlark-rust checks
+    /// a `**kwargs` annotation against the whole dict, so it's written
+    /// `**kw: dict[str, float]`, and this is the hint for one value.
+    pub kwargs: Option<Hint>,
+}
+
+impl InputHints {
+    pub fn get(&self, name: &str) -> &Hint {
+        self.named.get(name).or(self.kwargs.as_ref()).unwrap_or(&Hint::Any)
+    }
+}
+
+pub fn input_hints(ast: &AstModule) -> InputHints {
+    let mut hints = InputHints::default();
+    let Some(def) = main_def(ast) else { return hints };
+    for p in &def.params {
+        match &p.node {
+            ParameterP::Normal(name, ty, _) => {
+                let h = ty.as_ref().map_or(Hint::Any, |ty| hint(&ty.node.expr));
+                hints.named.insert(name.node.ident.clone(), h);
+            }
+            ParameterP::KwArgs(_, Some(ty)) => {
+                if let Hint::Dict(h) = hint(&ty.node.expr) {
+                    hints.kwargs = Some(*h);
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+/// The `Hint` for one annotation: where a JSON int should become a float.
+fn hint(ty: &AstExpr) -> Hint {
+    fn name(e: &AstExpr) -> Option<&str> {
+        match &e.node {
+            ExprP::Identifier(id) => Some(id.node.ident.as_str()),
+            _ => None,
+        }
+    }
+    match &ty.node {
+        ExprP::Identifier(id) if id.node.ident == "float" => Hint::Float,
+        ExprP::Index(b) if name(&b.0) == Some("list") => Hint::List(Box::new(hint(&b.1))),
+        ExprP::Index2(b) if name(&b.0) == Some("dict") => Hint::Dict(Box::new(hint(&b.2))),
+        // `T | None`: JSON null is None whatever the hint.
+        ExprP::Op(a, BinOp::BitOr, b) if name(b) == Some("None") => hint(a),
+        ExprP::Op(a, BinOp::BitOr, b) if name(a) == Some("None") => hint(b),
+        _ => Hint::Any,
+    }
 }
 
 /// Cells in `table(...)` literals: every element of a list or tuple written

@@ -1,7 +1,7 @@
 # starlark_c
 
 A small, C-friendly wrapper around [starlark-rust](https://github.com/facebook/starlark-rust).
-You can run Starlark scripts from C, C++, LuaJIT's FFI, or any language that
+You can run Starlark scripts from Python, C, C++, LuaJIT, or any language that
 can call C functions, without writing any Rust yourself.
 
 A script and a JSON request go in, and JSON comes out:
@@ -10,6 +10,51 @@ A script and a JSON request go in, and JSON comes out:
 script:   def main(x): return {"total": x["a"] + 1.5, "tags": ["p", "q"]}
 request:  {"inputs": {"x": {"a": 2}}}
 result:   {"ok": true, "value": {"total": 3.5, "tags": ["p", "q"]}, "log": "", "ticks": 0}
+```
+
+---
+
+## Quick start
+
+```sh
+cargo build --release
+```
+
+That builds a shared library, which most languages can load directly, and a
+static library for linking into a C program (see [Building](#building) for
+the file names). The examples below load the shared one.
+
+**Python**, with [examples/python/starlark_c.py](examples/python/starlark_c.py)
+(copy it into your project; it only needs `ctypes`):
+
+```python
+from starlark_c import Starlark
+
+sl = Starlark("target/release/libstarlark_c.so")  # starlark_c.dll, libstarlark_c.dylib
+result = sl.eval("def main(x):\n    return x * 2\n", {"x": 21})
+# {'ok': True, 'value': 42, 'log': '', 'ticks': 0}
+```
+
+**C**, with [include/starlark_c.h](include/starlark_c.h):
+
+```c
+char *result = slc_eval("def main(x):\n    return x * 2\n", "{\"inputs\": {\"x\": 21}}");
+/* {"ok":true,"value":42,"log":"","ticks":0} */
+slc_free_string(result);
+```
+
+**LuaJIT**:
+
+```lua
+local ffi = require("ffi")
+ffi.cdef[[
+char *slc_eval(const char *source, const char *request_json);
+void slc_free_string(char *s);
+]]
+local slc = ffi.load("starlark_c")  -- on the library search path, or a full path
+local p = slc.slc_eval("def main(x):\n    return x * 2\n", '{"inputs": {"x": 21}}')
+local result = ffi.string(p)  -- {"ok":true,"value":42,"log":"","ticks":0}
+slc.slc_free_string(p)
 ```
 
 ---
@@ -27,9 +72,9 @@ built to be safe to run when you don't trust the code:
 - People already know how to write it, because it reads like Python.
 
 **Why a wrapper?** The best Starlark implementation is written in Rust, and it
-has no C API. This crate is the bridge. It turns a Rust library into a static
-library with plain `extern "C"` functions, so a C project can link it like any
-other library.
+has no C API. This crate is the bridge. It turns a Rust library into a shared
+and a static library with plain `extern "C"` functions, so other languages
+can load it, and a C project can link it like any other library.
 
 **Why strings and JSON?** They are the easiest thing to pass across a C
 boundary. No structs need to line up, and no callbacks go from Rust back into
@@ -80,7 +125,8 @@ Every key is optional, and any other key is an error:
 {
   "inputs": {"prices": [3, 4.5], "rate": 2},
   "libs":   {"lib:helpers": "def double(x):\n    return x * 2\n"},
-  "limits": {"ticks": 10000000, "heap_bytes": 268435456, "call_depth": 200, "timeout_ms": 10000}
+  "limits": {"ticks": 10000000, "heap_bytes": 268435456, "call_depth": 200, "timeout_ms": 10000},
+  "strict": false
 }
 ```
 
@@ -90,6 +136,9 @@ Every key is optional, and any other key is an error:
   `load("lib:helpers", "double")`. The library never reads files, so your
   program supplies the source.
 - **limits** overrides the defaults below.
+- **strict**: `true` makes NaN, infinity and int dict keys in the result
+  errors (`"kind": "result"`) instead of `null` and strings. Use it when a
+  quiet `null` would hide a bug.
 
 ### The result
 
@@ -104,11 +153,17 @@ on failure too, so you can see how far the script got.
 
 Going in:
 
-- Ints and floats stay apart: `3` is an int and `3.0` is a float.
-- A JSON int passed to a parameter annotated `float` becomes a float. Many
+- Ints and floats stay apart: `3` is an int, and `3.0` and `1e2` are floats.
+- Ints are exact at any size: `1180591620717411303424` arrives as `1 << 70`.
+- A JSON int becomes a float where `main`'s annotation asks for one. Many
   JSON writers (Lua's, JavaScript's) write `100.0` as `100`, and Starlark won't
-  pass an int where `float` is declared. Other ints stay ints.
-- An int too big for 64 bits arrives as a float, so it may lose precision.
+  pass an int where `float` is declared. The annotations that count are
+  `float`, `float | None`, `list[float]` and `dict[str, float]`, nested to any
+  depth (`dict[str, list[float]]`). Other ints stay ints.
+- `**kwargs` gets the same treatment, but note that starlark-rust checks a
+  `**kwargs` annotation against the whole dict, so it's written
+  `**kw: dict[str, float]`, not `**kw: float` as in Python.
+- A number too big for a float (`1e400`) is a `request` error.
 
 Coming out:
 
@@ -116,14 +171,15 @@ Coming out:
 |---|---|
 | `None`, `True`, `"text"` | `null`, `true`, `"text"` |
 | int | a number, exact at any size (`1 << 70` stays exact) |
-| float | a number, always with a `.0` or exponent; **NaN and inf become `null`** |
+| float | a number, always with a `.0` or exponent; **NaN and inf become `null`** (errors with `strict`) |
 | list, tuple | an array |
-| dict | an object; **int keys become strings** (`{1: 2}` → `{"1": 2}`), other keys are an error |
+| dict | an object; **int keys become strings** (`{1: 2}` → `{"1": 2}`; errors with `strict`), other keys are an error |
 | struct | an object |
 | anything else (a function, a range) | an error |
 
 Results may nest at most 100 lists and dicts deep. A deeper result, or one
-that contains itself, is an error.
+that contains itself, is an error. So is a dict with both `1` and `"1"` as
+keys, which would be one key in JSON.
 
 When a result can't be converted, the error names where, as a
 [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
@@ -152,8 +208,8 @@ Nothing crashes your program. Every failure comes back as JSON:
 
 ## The Table API (optional)
 
-Build with `--features table` to get it. TestBench uses it. Here, a script
-doesn't work on rows of data. Instead it describes what to do with the data,
+Build with `--features table` to get it. Here, a script doesn't work on rows
+of data. Instead it describes what to do with the data,
 like a recipe, and your program follows the recipe:
 
 ```python
@@ -187,10 +243,10 @@ The result has three more keys:
     "by_customer": {"op": "group_by", ...}
   },
   "tables": ["/big_orders", "/by_customer"],
-  "ops": 9,
-  "functions": 0,
   "log": "",
-  "ticks": 0
+  "ticks": 9,
+  "ops": 9,
+  "functions": 0
 }
 ```
 
@@ -289,29 +345,48 @@ if you run code you really don't trust, also run it in a separate process.
 
 ## Building
 
-You need Rust 1.85 or newer.
+You need Rust 1.88 or newer.
 
 ```sh
 cargo build --release                    # the general library
 cargo build --release --features table   # with the Table API
 ```
 
-This builds a static library in `target/release/`:
+This builds both libraries in `target/release/`:
 
-- `libstarlark_c.a` on Linux and macOS
-- `starlark_c.lib` on Windows with MSVC
+| Platform | Shared library | Static library |
+|---|---|---|
+| Linux | `libstarlark_c.so` | `libstarlark_c.a` |
+| macOS | `libstarlark_c.dylib` | `libstarlark_c.a` |
+| Windows, MSVC | `starlark_c.dll`, import library `starlark_c.dll.lib` | `starlark_c.lib` |
+| Windows, MinGW | `starlark_c.dll`, import library `libstarlark_c.dll.a` | `libstarlark_c.a` |
 
-For Windows with MinGW (GCC), build the GNU target instead:
+For Windows with MinGW (GCC), build the GNU target, into
+`target/x86_64-pc-windows-gnu/release/`:
 
 ```sh
 cargo build --release --target x86_64-pc-windows-gnu
-# -> target/x86_64-pc-windows-gnu/release/libstarlark_c.a
 ```
 
-The release build uses link-time optimization, so it's slow to build but
-smaller and faster to run.
+`cargo build` doesn't run link-time optimization, even though the release
+profile asks for it: Cargo runs it only when every crate type allows it, and
+the `rlib` that `cargo test` needs doesn't. To get a link-time optimized
+library, build that one crate type on its own. It takes several minutes:
 
-### Linking it into a C program
+```sh
+cargo rustc --release --lib --crate-type cdylib      # or staticlib
+```
+
+### Using the shared library
+
+Load it at run time (Python's `ctypes`, LuaJIT's `ffi.load`, Node's `koffi`,
+`dlopen`, `LoadLibrary`), or link a C program against it: `-lstarlark_c`, or
+the import library on Windows. It exports only the `slc_*` functions, and it
+needs no other libraries. Ship it next to your program: on Linux and macOS,
+also give the program an rpath (`-Wl,-rpath,<dir>`) or put the library on
+the loader's search path.
+
+### Linking the static library
 
 Add `include/` to your include path, link the static library, and link the
 system libraries that Rust's standard library needs. Cargo will list those for
@@ -321,28 +396,40 @@ you:
 cargo rustc --release --lib -- --print native-static-libs
 ```
 
-Add the libraries it prints to your link line.
+Add the libraries it prints to your link line. With MinGW, leave out
+`-lwindows.0.52.0`: that import library sits inside a crate's folder, and
+MinGW's own system libraries cover it. [tests/smoke.sh](tests/smoke.sh) does
+all of this.
 
-**From LuaJIT:** copy the declarations from `starlark_c.h` into an `ffi.cdef`
-and call them through `ffi.C`. The functions have to be exported from the
-executable for this to work. On Windows, use a `.def` file.
+**From LuaJIT, statically linked:** copy the declarations from `starlark_c.h`
+into an `ffi.cdef` and call them through `ffi.C`. The functions have to be
+exported from the executable for this to work: on Windows use a `.def` file,
+and on Linux an export list.
 
 ---
 
 ## Testing
 
 ```sh
-cargo test                    # the general API
-cargo test --features table   # the general API and the Table API
-tests/smoke.sh                # links the library from C (MinGW only, for now)
+cargo test                           # the general API
+cargo test --features table          # the general API and the Table API
+tests/smoke.sh                       # C, both libraries, and Python
+tests/smoke.sh --features table
 ```
 
 - [tests/eval.rs](tests/eval.rs) covers the general API: JSON in and out, the
   edge cases above, errors, limits, timeouts, libraries and determinism.
 - [tests/table.rs](tests/table.rs) covers the Table API: plans, `tables`,
   tagged scalars and `map_rows`.
-- [tests/smoke.c](tests/smoke.c) is a real C program that links the static
-  library and calls each function. It's the only test that reads the header.
+- [tests/smoke.sh](tests/smoke.sh) builds the release libraries and links
+  [tests/smoke.c](tests/smoke.c), a real C program, against each of them. It
+  also runs the Python example on the shared library, if Python 3.8 or newer
+  is installed. It's the only test that reads the header. It runs on Linux,
+  macOS, and Windows with MinGW (from Git Bash or MSYS2), and needs a C
+  compiler (`$CC`, `cc`, `gcc` or `clang`).
+
+[CI](.github/workflows/ci.yml) runs all of these on Linux, macOS and Windows,
+and checks that the crate builds with Rust 1.88.
 
 ---
 
@@ -363,9 +450,15 @@ part of a cache key.
 |---|---|
 | [include/starlark_c.h](include/starlark_c.h) | The C header, the full API reference |
 | [src/lib.rs](src/lib.rs) | The C functions, limits, running scripts, and catching panics |
-| [src/json.rs](src/json.rs) | `main`'s result as JSON |
-| [src/check.rs](src/check.rs) | Checking a script without running it: `main`'s signature, `size`, `literals` |
+| [src/json.rs](src/json.rs) | JSON inputs as Starlark values, and `main`'s result as JSON |
+| [src/check.rs](src/check.rs) | Checking a script without running it: `main`'s signature, `size`, `literals`; reading `main`'s annotations for its inputs |
 | [src/api.rs](src/api.rs) | The Table API that scripts see, and the plan format (feature `table`) |
 | [src/scalar.rs](src/scalar.rs) | Tagged scalars inside plans and rows (feature `table`) |
 | [tests/](tests/) | Rust tests of the C API, and a C smoke test |
+| [examples/python/starlark_c.py](examples/python/starlark_c.py) | The shared library from Python, with `ctypes` |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI: tests on Linux, macOS and Windows |
 | [todo.md](todo.md) | The 0.2.0 work list |
+
+## License
+
+[Apache-2.0](LICENSE), the same license as starlark-rust.
