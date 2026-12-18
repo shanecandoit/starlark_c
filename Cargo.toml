@@ -1,0 +1,44 @@
+# starlark_c: Starlark (starlark-rust) behind a small C API. A script and a
+# JSON request go in, and JSON comes out. See include/starlark_c.h and
+# README.md.
+#
+# `starlark` below is starlark-rust (github.com/facebook/starlark-rust): the
+# repo is starlark-rust, and the crate on crates.io is `starlark`.
+#
+# starlark and starlark_syntax are pinned to exact versions (=), and
+# Cargo.lock pins everything else. Upgrade them together: starlark 0.14.3
+# itself requires starlark_syntax =0.14.2.
+
+[package]
+name = "starlark_c"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85" # starlark 0.14 is a Rust 2024-edition crate
+publish = false
+
+[lib]
+# staticlib: linked into the host program.
+# rlib: lets `cargo test` call the C API from Rust.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+# The Table API: input tables arrive as handles, and Tables in main's result
+# come back as plans for the host to execute. TestBench builds with it.
+table = []
+
+[dependencies]
+starlark = "=0.14.3"
+starlark_syntax = "=0.14.2"
+allocative = "0.3.6"
+anyhow = "1"
+derive_more = { version = "1", features = ["display"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+# A panic must be caught at the C boundary (catch_unwind), never abort the app.
+panic = "unwind"
+# Smaller and faster: whole-program optimization across starlark and its
+# dependencies. Slower to build.
+lto = true
+codegen-units = 1
