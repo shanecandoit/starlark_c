@@ -47,7 +47,7 @@ log="$dir/smoke-build.log"
 saved="$dir/native-static-libs.txt"
 # ${1+"$@"} is "$@": bash 3.2 (macOS) calls an empty "$@" unbound under set -u.
 build() {
-    cargo rustc --release --lib --target "$target" ${1+"$@"} -- --print native-static-libs 2>&1 | tee "$log"
+    CARGO_TERM_COLOR=never cargo rustc --release --lib --target "$target" ${1+"$@"} -- --print native-static-libs 2>&1 | tee "$log"
 }
 build ${1+"$@"}
 if ! grep -q 'native-static-libs: ' "$log" && [ ! -f "$saved" ]; then
@@ -55,12 +55,14 @@ if ! grep -q 'native-static-libs: ' "$log" && [ ! -f "$saved" ]; then
     build ${1+"$@"}
 fi
 if grep -q 'native-static-libs: ' "$log"; then
-    sed -n 's/^.*native-static-libs: //p' "$log" | tail -n 1 > "$saved"
+    # A caller's --color flag can override CARGO_TERM_COLOR. Strip SGR
+    # sequences so a trailing reset cannot become part of the last -l flag.
+    sed -E $'s/\033\\[[0-9;]*m//g' "$log" | sed -n 's/^.*native-static-libs: //p' | tail -n 1 > "$saved"
 fi
 # The C compiler already adds the platform's C runtime. On macOS that is
 # libSystem, which also provides the math functions. Avoid explicit aliases
 # such as -lm that may not exist in the SDK.
-read -r -a native_libs < "$saved"
+read -r -a native_libs < <(sed -E $'s/\033\\[[0-9;]*m//g' "$saved")
 libs=()
 for lib in "${native_libs[@]}"; do
     case "$target:$lib" in

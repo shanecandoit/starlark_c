@@ -28,7 +28,8 @@ Table API is an optional Cargo feature, `table`.
 - [x] Commit and push the 0.2.0 implementation and CI fixes
 - [x] Watch the first CI runs ([latest initial run](https://github.com/shanecandoit/starlark_c/actions/runs/50408808745)).
       Rust tests passed on all three platforms and the Rust 1.88 check passed.
-      The C smoke tests failed at the static link (`-lc`, `-lm`,
+      The C smoke tests failed at the static link. Cargo's colored output
+      appended an ANSI reset to the last native library flag (`-lc`, `-lm`,
       `-lsynchronization`).
 - [x] Fix the smoke test's platform-specific linker flags and exercise the
       LuaJIT example in CI.
