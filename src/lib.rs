@@ -99,6 +99,9 @@ impl Limits {
         let mut limits = Limits::default();
         let Some(j) = j else { return Ok(limits) };
         let obj = j.as_object().ok_or_else(|| anyhow!("`limits` must be an object"))?;
+        if let Some(key) = obj.keys().find(|key| !matches!(key.as_str(), "ticks" | "heap_bytes" | "call_depth" | "timeout_ms")) {
+            return Err(anyhow!("unknown limit `limits.{key}`"));
+        }
         let get = |key: &str| -> anyhow::Result<Option<u64>> {
             match obj.get(key) {
                 None => Ok(None),
@@ -112,10 +115,10 @@ impl Limits {
             limits.ticks = n;
         }
         if let Some(n) = get("heap_bytes")? {
-            limits.heap_bytes = n as usize;
+            limits.heap_bytes = usize::try_from(n).map_err(|_| anyhow!("`limits.heap_bytes` is too large for this platform"))?;
         }
         if let Some(n) = get("call_depth")? {
-            limits.call_depth = n as usize;
+            limits.call_depth = usize::try_from(n).map_err(|_| anyhow!("`limits.call_depth` is too large for this platform"))?;
         }
         if let Some(n) = get("timeout_ms")? {
             limits.timeout = Duration::from_millis(n);
@@ -128,13 +131,13 @@ impl Limits {
 /// stopped it, if any.
 struct Watch {
     limits: Limits,
-    deadline: Instant,
+    start: Instant,
     timed_out: Cell<bool>,
 }
 
 impl Watch {
     fn new(limits: Limits) -> Watch {
-        Watch { limits, deadline: Instant::now() + limits.timeout, timed_out: Cell::new(false) }
+        Watch { limits, start: Instant::now(), timed_out: Cell::new(false) }
     }
 
     fn apply<'a>(&'a self, eval: &mut Evaluator<'_, 'a, '_>) -> anyhow::Result<()> {
@@ -142,7 +145,7 @@ impl Watch {
         eval.set_max_heap_size(self.limits.heap_bytes)?;
         eval.set_max_callstack_size(self.limits.call_depth)?;
         eval.set_check_cancelled(Box::new(move || {
-            let late = Instant::now() > self.deadline;
+            let late = self.start.elapsed() > self.limits.timeout;
             if late {
                 self.timed_out.set(true);
             }
@@ -173,10 +176,19 @@ impl PrintHandler for Log {
     fn println(&self, text: &str) -> starlark::Result<()> {
         let mut log = self.0.borrow_mut();
         if log.len() < LOG_CAP {
-            log.push_str(text);
-            log.push('\n');
-            if log.len() >= LOG_CAP {
-                log.truncate(LOG_CAP);
+            let remaining = LOG_CAP - log.len();
+            if text.len() < remaining {
+                log.push_str(text);
+                log.push('\n');
+                if log.len() == LOG_CAP {
+                    log.push_str("\n[log truncated]\n");
+                }
+            } else {
+                let mut end = remaining;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                log.push_str(&text[..end]);
                 log.push_str("\n[log truncated]\n");
             }
         }

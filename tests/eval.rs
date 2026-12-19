@@ -257,6 +257,16 @@ fn print_goes_to_the_log() {
 }
 
 #[test]
+fn log_truncation_preserves_utf8() {
+    // Three-byte characters make the 64 KiB boundary fall inside a character.
+    let src = "def main():\n    print('€' * 30000)\n    print('after')\n    return 1\n";
+    let j = eval(src, json!({}));
+    assert_eq!(j["ok"], true, "{j}");
+    let log = j["log"].as_str().unwrap();
+    assert_eq!(log, format!("{}\n[log truncated]\n", "€".repeat((64 << 10) / 3)));
+}
+
+#[test]
 fn tick_limit_stops_runaway_loops() {
     let src = "def main():\n    for i in range(100000000):\n        pass\n";
     let j = eval(src, json!({ "limits": { "ticks": 10000 } }));
@@ -286,7 +296,7 @@ fn libraries_load_from_the_request() {
 #[test]
 fn bad_requests_are_errors_not_crashes() {
     let src = "def main():\n    return 1\n";
-    for req in [json!("not an object"), json!({ "input": {} }), json!({ "inputs": [] }), json!({ "limits": { "ticks": -1 } })] {
+    for req in [json!("not an object"), json!({ "input": {} }), json!({ "inputs": [] }), json!({ "limits": { "ticks": -1 } }), json!({ "limits": { "tick": 1 } })] {
         let j = eval(src, req.clone());
         assert_eq!(j["kind"], "request", "{req} -> {j}");
     }

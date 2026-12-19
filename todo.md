@@ -25,31 +25,42 @@ Table API is an optional Cargo feature, `table`.
 
 ## Release
 
-- [ ] Commit and push
-- [ ] Watch the first CI run. These have only run on Windows so far:
-      - smoke.sh on Linux and macOS: the rpath for the shared library, and
-        clang with `-pedantic -Werror`
-      - the Windows job: MSYS2's UCRT64 GCC building `x86_64-pc-windows-gnu`
-      - the `msrv` job on Rust 1.88
+- [x] Commit and push the 0.2.0 implementation and CI fixes
+- [x] Watch the first CI runs ([latest initial run](https://github.com/shanecandoit/starlark_c/actions/runs/50408808745)).
+      Rust tests passed on all three platforms and the Rust 1.88 check passed.
+      The C smoke tests failed at the static link (`-lc`, `-lm`,
+      `-lsynchronization`).
+- [x] Fix the smoke test's platform-specific linker flags and exercise the
+      LuaJIT example in CI.
+- [ ] Confirm a green CI run, including the static and shared C smoke tests
+      on Linux, macOS and Windows/MSYS2.
 - [ ] Tag `v0.2.0` once CI passes
 
 ## Next
 
-- [ ] Run the README's LuaJIT example. It hasn't been run: there was no
-      LuaJIT on the machine.
-- [ ] LTO: `cargo build` skips it, because Cargo runs LTO only when every crate
-      type allows it and `rlib` doesn't. Drop `lto = true`, or move the tests
-      into the crate so it needs no `rlib`, and measure what LTO buys.
+- [x] Run the README's LuaJIT example (using TestBenchGui's LuaJIT build).
+      Keep it runnable from `examples/lua/starlark_c.lua` and `tests/smoke.sh`.
+- [x] Remove the default `lto = true` and document the explicit opt-in. With
+      Rust 1.91, MinGW and `table`, the DLL went from 10.9 MiB to 7.2 MiB
+      with LTO. The LTO build took 1m54s with cached dependencies.
+- [x] Reject over-nested Table plans and expressions, and truncate logs on
+      UTF-8 character boundaries. Cover these cases with regression tests.
+- [ ] Bound the total size of generated plans and results. Repeated joins or
+      shared container values can produce huge JSON trees even at shallow
+      nesting depths, and the Table API's JSON allocations live outside the
+      Starlark heap limit.
+- [ ] Cap library dependency depth and exercise more failure paths, such as
+      deep `load()` chains and concurrent evaluations.
 
 ## In TestBench (not this repo)
 
-- [ ] After the tag: `git add vendor/starlark_c` in TestBenchGui, then commit
-      `.gitmodules`, the submodule, `spec.md` and `.gitignore`
+- [ ] After the tag: update and commit the submodule pointer in TestBenchGui.
+      `.gitmodules` and the original submodule pointer are already committed.
 - [ ] Drop the `vendor/*/target/` line from `.gitignore`: git never looks
       inside a submodule from the outer repo
 - [ ] spec.md §16 says the release build uses link-time optimization (about
       5 minutes, about 8.6 MB). `cargo build` doesn't run LTO (see Next), so
       fix that line and measure again
-- [ ] Consider `ffi.load` on the shared library instead of exporting `slc_*`
-      from the executable: no `.def` file or `exports.list` entries needed
+- [x] Consider `ffi.load` on the shared library. Keep static linking in
+      TestBench to meet its single-executable packaging requirement.
 - [ ] When TestBench's CMake links the library, add a ctest there

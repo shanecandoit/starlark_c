@@ -46,6 +46,23 @@ use starlark::values::tuple::TupleRef;
 /// one), and the check also stops values that contain themselves.
 pub const MAX_DEPTH: usize = 100;
 
+/// Checks an already-converted JSON value, including the nodes of a Table
+/// plan. `depth` is the number of containers around the value.
+#[cfg(feature = "table")]
+pub(crate) fn check_depth(value: &J, depth: usize) -> anyhow::Result<()> {
+    if !value.is_array() && !value.is_object() {
+        return Ok(());
+    }
+    if depth >= MAX_DEPTH {
+        bail!("JSON is nested more than {MAX_DEPTH} levels deep");
+    }
+    match value {
+        J::Array(values) => values.iter().try_for_each(|value| check_depth(value, depth + 1)),
+        J::Object(values) => values.values().try_for_each(|value| check_depth(value, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
 /// Appends one JSON Pointer step to `path` and returns its old length.
 fn push(path: &mut String, key: &str) -> usize {
     let len = path.len();
@@ -155,6 +172,7 @@ impl Walk {
         let path = &self.path;
         #[cfg(feature = "table")]
         if let Some(t) = crate::api::TableV::from_value(v) {
+            check_depth(&t.plan, depth).map_err(|e| anyhow!("main's result has a Table at {path:?}: {e}"))?;
             self.tables.push(path.clone());
             return Ok((*t.plan).clone());
         }

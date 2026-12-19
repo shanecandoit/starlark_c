@@ -52,9 +52,4 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 [profile.release]
 # A panic must be caught at the C boundary (catch_unwind), never abort the app.
 panic = "unwind"
-# Whole-program optimization across starlark and its dependencies. Cargo
-# runs it only when every crate type allows it, and rlib doesn't, so a plain
-# `cargo build` skips it. To get it, build one crate type:
-#   cargo rustc --release --lib --crate-type cdylib     (or staticlib)
-lto = true
 codegen-units = 1

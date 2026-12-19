@@ -57,6 +57,9 @@ local result = ffi.string(p)  -- {"ok":true,"value":42,"log":"","ticks":0}
 slc.slc_free_string(p)
 ```
 
+Run [examples/lua/starlark_c.lua](examples/lua/starlark_c.lua) with the path to
+the shared library to try this from the command line.
+
 ---
 
 ## Why this exists
@@ -177,7 +180,8 @@ Coming out:
 | struct | an object |
 | anything else (a function, a range) | an error |
 
-Results may nest at most 100 lists and dicts deep. A deeper result, or one
+Results may nest at most 100 JSON arrays and objects deep, including Table
+plans when enabled. A deeper result, or one
 that contains itself, is an error. So is a dict with both `1` and `"1"` as
 keys, which would be one key in JSON.
 
@@ -187,7 +191,7 @@ When a result can't be converted, the error names where, as a
 
 ### Errors
 
-Nothing crashes your program. Every failure comes back as JSON:
+Script errors come back as JSON:
 
 ```json
 {"ok": false, "kind": "parse", "error": "...message with a source snippet...", "log": "", "ticks": 0}
@@ -368,14 +372,18 @@ For Windows with MinGW (GCC), build the GNU target, into
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-`cargo build` doesn't run link-time optimization, even though the release
-profile asks for it: Cargo runs it only when every crate type allows it, and
-the `rlib` that `cargo test` needs doesn't. To get a link-time optimized
-library, build that one crate type on its own. It takes several minutes:
+The default release profile builds the shared and static libraries together.
+For optional whole-program link-time optimization (LTO), build a single
+crate type and enable LTO explicitly:
 
 ```sh
-cargo rustc --release --lib --crate-type cdylib      # or staticlib
+CARGO_PROFILE_RELEASE_LTO=true cargo rustc --release --lib --crate-type cdylib
+# or --crate-type staticlib (add --features table if needed)
 ```
+
+On Windows/MinGW with the Table API, a measurement with cached dependencies
+on Rust 1.91 reduced the DLL from 10.9 MiB to 7.2 MiB. The LTO link and crate
+build took about 1 minute 54 seconds. Build times and sizes vary by platform.
 
 ### Using the shared library
 
@@ -398,8 +406,11 @@ cargo rustc --release --lib -- --print native-static-libs
 
 Add the libraries it prints to your link line. With MinGW, leave out
 `-lwindows.0.52.0`: that import library sits inside a crate's folder, and
-MinGW's own system libraries cover it. [tests/smoke.sh](tests/smoke.sh) does
-all of this.
+MinGW's own system libraries cover it. If your MinGW lacks
+`libsynchronization.a`, use `-lmincore` in its place. The C compiler adds the
+C runtime on Linux and libSystem (including math) on macOS, so those do not
+need explicit `-lc`, `-lSystem` or macOS `-lm` flags. [tests/smoke.sh](tests/smoke.sh)
+handles these cases.
 
 **From LuaJIT, statically linked:** copy the declarations from `starlark_c.h`
 into an `ffi.cdef` and call them through `ffi.C`. The functions have to be
@@ -413,7 +424,7 @@ and on Linux an export list.
 ```sh
 cargo test                           # the general API
 cargo test --features table          # the general API and the Table API
-tests/smoke.sh                       # C, both libraries, and Python
+tests/smoke.sh                       # C, both libraries, Python and LuaJIT
 tests/smoke.sh --features table
 ```
 
@@ -423,8 +434,10 @@ tests/smoke.sh --features table
   tagged scalars and `map_rows`.
 - [tests/smoke.sh](tests/smoke.sh) builds the release libraries and links
   [tests/smoke.c](tests/smoke.c), a real C program, against each of them. It
-  also runs the Python example on the shared library, if Python 3.8 or newer
-  is installed. It's the only test that reads the header. It runs on Linux,
+  also runs the Python and LuaJIT examples on the shared library when their
+  interpreters are installed (Python 3.8 or newer). Set `LUAJIT` to the path
+  of a LuaJIT executable if it is outside your PATH. It's the only test that
+  reads the header. It runs on Linux,
   macOS, and Windows with MinGW (from Git Bash or MSYS2), and needs a C
   compiler (`$CC`, `cc`, `gcc` or `clang`).
 
@@ -456,6 +469,7 @@ part of a cache key.
 | [src/scalar.rs](src/scalar.rs) | Tagged scalars inside plans and rows (feature `table`) |
 | [tests/](tests/) | Rust tests of the C API, and a C smoke test |
 | [examples/python/starlark_c.py](examples/python/starlark_c.py) | The shared library from Python, with `ctypes` |
+| [examples/lua/starlark_c.lua](examples/lua/starlark_c.lua) | The shared library from LuaJIT, with `ffi` |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI: tests on Linux, macOS and Windows |
 | [todo.md](todo.md) | The 0.2.0 work list |
 

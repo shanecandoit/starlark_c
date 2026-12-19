@@ -4,8 +4,8 @@
 #   1. links tests/smoke.c against the static library, plus the system
 #      libraries rustc says it needs, and runs it;
 #   2. links tests/smoke.c against the shared library, and runs it;
-#   3. runs examples/python/starlark_c.py on the shared library, if Python 3
-#      is installed.
+#   3. runs the Python and LuaJIT examples on the shared library, if their
+#      interpreters are installed.
 #
 # This is the only test that reads include/starlark_c.h; `cargo test` goes
 # through Rust. Pass Cargo flags to choose the build:
@@ -57,26 +57,43 @@ fi
 if grep -q 'native-static-libs: ' "$log"; then
     sed -n 's/^.*native-static-libs: //p' "$log" | tail -n 1 > "$saved"
 fi
-# -lwindows.0.52.0 is an import library inside a crate's folder, where a C
-# link can't see it. MinGW's own system libraries define the same symbols.
-libs=$(sed 's/-lwindows\.[0-9.]*//g' "$saved")
+# The C compiler already adds the platform's C runtime. On macOS that is
+# libSystem, which also provides the math functions. Avoid explicit aliases
+# such as -lm that may not exist in the SDK.
+read -r -a native_libs < "$saved"
+libs=()
+for lib in "${native_libs[@]}"; do
+    case "$target:$lib" in
+        *-apple-*:-lSystem|*-apple-*:-lm|*-apple-*:-lc|*-linux-*:-lc) continue ;;
+        # MinGW provides the imports from this windows-sys crate itself.
+        *-windows-gnu:-lwindows.[0-9]*) continue ;;
+        *-windows-gnu:-lsynchronization)
+            # Some MinGW distributions provide WaitOnAddress and its wake
+            # functions through libmincore instead of libsynchronization.
+            if [ "$("$cc" -print-file-name=libsynchronization.a)" = libsynchronization.a ]; then
+                lib=-lmincore
+            fi
+            ;;
+    esac
+    libs+=("$lib")
+done
 
 exe=""
-static=""
-shared="-L$dir -lstarlark_c"
+static=()
+shared=("-L$dir" -lstarlark_c)
 case "$target" in
     *-windows-gnu)
         exe=".exe"
-        static="-static"   # also link GCC's runtime statically
-        shared="$dir/libstarlark_c.dll.a"   # the DLL's import library
+        static=(-static)   # also link GCC's runtime statically
+        shared=("$dir/libstarlark_c.dll.a")   # the DLL's import library
         dll="$dir/starlark_c.dll"
         ;;
     *-apple-*)
-        shared="$shared -Wl,-rpath,$PWD/$dir"
+        shared+=("-Wl,-rpath,$PWD/$dir")
         dll="$dir/libstarlark_c.dylib"
         ;;
     *)
-        shared="$shared -Wl,-rpath,$PWD/$dir"
+        shared+=("-Wl,-rpath,$PWD/$dir")
         dll="$dir/libstarlark_c.so"
         ;;
 esac
@@ -93,16 +110,14 @@ if [ -n "$cxx" ]; then
     "$cxx" -fsyntax-only -Wall -Wextra -Werror -x c++ include/starlark_c.h
 fi
 
-cflags="-std=c99 -pedantic -O2 -Wall -Wextra -Werror -Iinclude"
+cflags=(-std=c99 -pedantic -O2 -Wall -Wextra -Werror -Iinclude)
 
-echo "== static library ($cc, $libs)"
-# shellcheck disable=SC2086 # $cflags, $static and $libs are lists of flags
-"$cc" $cflags tests/smoke.c "$dir/libstarlark_c.a" $static $libs -o "$dir/smoke-static$exe"
+echo "== static library ($cc, ${libs[*]})"
+"$cc" "${cflags[@]}" tests/smoke.c "$dir/libstarlark_c.a" ${static[@]+"${static[@]}"} ${libs[@]+"${libs[@]}"} -o "$dir/smoke-static$exe"
 "$dir/smoke-static$exe"
 
 echo "== shared library ($dll)"
-# shellcheck disable=SC2086
-"$cc" $cflags tests/smoke.c $shared -o "$dir/smoke-shared$exe"
+"$cc" "${cflags[@]}" tests/smoke.c "${shared[@]}" -o "$dir/smoke-shared$exe"
 # On Windows the exe finds the DLL because they're in the same folder.
 "$dir/smoke-shared$exe"
 
@@ -118,4 +133,15 @@ if [ -n "$py" ]; then
     "$py" examples/python/starlark_c.py "$dll"
 else
     echo "== Python ctypes: skipped, no Python 3.8+ found"
+fi
+
+luajit=${LUAJIT:-}
+if [ -z "$luajit" ]; then
+    luajit=$(command -v luajit || true)
+fi
+if [ -n "$luajit" ]; then
+    echo "== LuaJIT FFI ($luajit)"
+    "$luajit" examples/lua/starlark_c.lua "$dll"
+else
+    echo "== LuaJIT FFI: skipped, no LuaJIT found (set LUAJIT to its path)"
 fi

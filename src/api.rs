@@ -58,6 +58,7 @@ use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark::values::tuple::UnpackTuple;
 
+use crate::json::check_depth;
 use crate::scalar::to_scalar;
 
 // ---------------------------------------------------------------------------
@@ -94,9 +95,10 @@ pub struct TableV {
 starlark_simple_value!(TableV);
 
 impl TableV {
-    fn new(plan: J) -> Self {
+    fn new(plan: J) -> anyhow::Result<Self> {
+        check_depth(&plan, 0)?;
         tick();
-        TableV { plan: Arc::new(plan) }
+        Ok(TableV { plan: Arc::new(plan) })
     }
 
     /// An input slot of `main`. Doesn't count as an op.
@@ -119,22 +121,23 @@ pub struct ExprV {
 starlark_simple_value!(ExprV);
 
 impl ExprV {
-    fn new(node: J) -> Self {
+    fn new(node: J) -> anyhow::Result<Self> {
+        check_depth(&node, 0)?;
         tick();
-        ExprV { node: Arc::new(node) }
+        Ok(ExprV { node: Arc::new(node) })
     }
 
     fn node(&self) -> J {
         (*self.node).clone()
     }
 
-    fn call(&self, name: &str, more_args: Vec<J>) -> ExprV {
+    fn call(&self, name: &str, more_args: Vec<J>) -> anyhow::Result<ExprV> {
         let mut args = vec![self.node()];
         args.extend(more_args);
         ExprV::new(json!({ "fn": name, "args": args }))
     }
 
-    fn call_with(&self, name: &str, params: J) -> ExprV {
+    fn call_with(&self, name: &str, params: J) -> anyhow::Result<ExprV> {
         let mut node = json!({ "fn": name, "args": [self.node()] });
         if let (J::Object(n), J::Object(p)) = (&mut node, params) {
             n.extend(p);
@@ -165,9 +168,11 @@ pub struct WhenThenV {
 starlark_simple_value!(WhenThenV);
 
 impl WhenThenV {
-    fn finish(&self, otherwise: J) -> J {
+    fn finish(&self, otherwise: J) -> anyhow::Result<J> {
         let branches: Vec<J> = self.branches.iter().map(|(c, v)| json!([c, v])).collect();
-        json!({ "fn": "when", "branches": branches, "otherwise": otherwise })
+        let node = json!({ "fn": "when", "branches": branches, "otherwise": otherwise });
+        check_depth(&node, 0)?;
+        Ok(node)
     }
 }
 
@@ -216,7 +221,7 @@ fn to_expr(v: Value) -> anyhow::Result<J> {
         return Ok(e.node());
     }
     if let Some(w) = WhenThenV::from_value(v) {
-        return Ok(w.finish(json!({ "lit": null })));
+        return w.finish(json!({ "lit": null }));
     }
     if TableV::from_value(v).is_some() {
         bail!("expected an expression, got a Table");
@@ -278,7 +283,7 @@ fn sl_err(e: anyhow::Error) -> starlark::Error {
 
 fn binop<'v>(name: &str, lhs: J, rhs: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
     let rhs = to_expr(rhs).map_err(sl_err)?;
-    Ok(heap.alloc(ExprV::new(json!({ "fn": name, "args": [lhs, rhs] }))))
+    Ok(heap.alloc(ExprV::new(json!({ "fn": name, "args": [lhs, rhs] })).map_err(sl_err)?))
 }
 
 const COMPARE_HINT: &str = "expressions can't be compared with operators, because Starlark \
@@ -308,9 +313,10 @@ impl<'v> StarlarkValue<'v> for ExprV {
     }
 
     fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        Some(to_expr(lhs).map_err(sl_err).map(|l| {
-            heap.alloc(ExprV::new(json!({ "fn": "add", "args": [l, self.node()] })))
-        }))
+        Some(to_expr(lhs)
+            .and_then(|l| ExprV::new(json!({ "fn": "add", "args": [l, self.node()] })))
+            .map(|expr| heap.alloc(expr))
+            .map_err(sl_err))
     }
 
     fn sub(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
@@ -322,9 +328,10 @@ impl<'v> StarlarkValue<'v> for ExprV {
     }
 
     fn rmul(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        Some(to_expr(lhs).map_err(sl_err).map(|l| {
-            heap.alloc(ExprV::new(json!({ "fn": "mul", "args": [l, self.node()] })))
-        }))
+        Some(to_expr(lhs)
+            .and_then(|l| ExprV::new(json!({ "fn": "mul", "args": [l, self.node()] })))
+            .map(|expr| heap.alloc(expr))
+            .map_err(sl_err))
     }
 
     fn div(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
@@ -340,7 +347,7 @@ impl<'v> StarlarkValue<'v> for ExprV {
     }
 
     fn minus(&self, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        Ok(heap.alloc(self.call("neg", vec![])))
+        Ok(heap.alloc(self.call("neg", vec![]).map_err(sl_err)?))
     }
 
     fn bit_and(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
@@ -352,61 +359,61 @@ impl<'v> StarlarkValue<'v> for ExprV {
     }
 
     fn bit_not(&self, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        Ok(heap.alloc(self.call("not", vec![])))
+        Ok(heap.alloc(self.call("not", vec![]).map_err(sl_err)?))
     }
 }
 
 #[starlark_module]
 fn expr_methods(builder: &mut MethodsBuilder) {
     fn eq<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("eq", vec![to_expr(other)?]))
+        this.call("eq", vec![to_expr(other)?])
     }
 
     fn ne<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("ne", vec![to_expr(other)?]))
+        this.call("ne", vec![to_expr(other)?])
     }
 
     fn lt<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("lt", vec![to_expr(other)?]))
+        this.call("lt", vec![to_expr(other)?])
     }
 
     fn le<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("le", vec![to_expr(other)?]))
+        this.call("le", vec![to_expr(other)?])
     }
 
     fn gt<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("gt", vec![to_expr(other)?]))
+        this.call("gt", vec![to_expr(other)?])
     }
 
     fn ge<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] other: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("ge", vec![to_expr(other)?]))
+        this.call("ge", vec![to_expr(other)?])
     }
 
     fn not_(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("not", vec![]))
+        this.call("not", vec![])
     }
 
     fn is_null(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("is_null", vec![]))
+        this.call("is_null", vec![])
     }
 
     fn is_not_null(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("is_not_null", vec![]))
+        this.call("is_not_null", vec![])
     }
 
     fn fill_null<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] value: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.call("fill_null", vec![to_expr(value)?]))
+        this.call("fill_null", vec![to_expr(value)?])
     }
 
     /// True where the value is one of `values` (a list of scalars).
     fn is_in<'v>(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] values: Value<'v>) -> anyhow::Result<ExprV> {
         let list = ListRef::from_value(values).ok_or_else(|| anyhow!("is_in() takes a list of values"))?;
         let values: Vec<J> = list.content().iter().map(|v| to_scalar(*v)).collect::<anyhow::Result<_>>()?;
-        Ok(this.call_with("is_in", json!({ "values": values })))
+        this.call_with("is_in", json!({ "values": values }))
     }
 
     fn alias(#[starlark(this)] this: &ExprV, #[starlark(require = pos)] name: &str) -> anyhow::Result<ExprV> {
-        Ok(this.call_with("alias", json!({ "name": name })))
+        this.call_with("alias", json!({ "name": name }))
     }
 
     /// Converts to `int`, `float`, `str`, `bool` or `date`.
@@ -414,46 +421,46 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         if !matches!(dtype, "int" | "float" | "str" | "bool" | "date") {
             bail!("cast() takes \"int\", \"float\", \"str\", \"bool\" or \"date\", not {dtype:?}");
         }
-        Ok(this.call_with("cast", json!({ "dtype": dtype })))
+        this.call_with("cast", json!({ "dtype": dtype }))
     }
 
     fn abs(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("abs", vec![]))
+        this.call("abs", vec![])
     }
 
     fn round(#[starlark(this)] this: &ExprV, #[starlark(default = 0)] decimals: i32) -> anyhow::Result<ExprV> {
-        Ok(this.call_with("round", json!({ "decimals": decimals })))
+        this.call_with("round", json!({ "decimals": decimals }))
     }
 
     // Aggregations. They are methods, so they don't shadow the built-in
     // min() and max().
 
     fn sum(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("sum", vec![]))
+        this.call("sum", vec![])
     }
 
     fn mean(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("mean", vec![]))
+        this.call("mean", vec![])
     }
 
     fn min(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("min", vec![]))
+        this.call("min", vec![])
     }
 
     fn max(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("max", vec![]))
+        this.call("max", vec![])
     }
 
     fn n_unique(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("n_unique", vec![]))
+        this.call("n_unique", vec![])
     }
 
     fn first(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("first", vec![]))
+        this.call("first", vec![])
     }
 
     fn last(#[starlark(this)] this: &ExprV) -> anyhow::Result<ExprV> {
-        Ok(this.call("last", vec![]))
+        this.call("last", vec![])
     }
 
     #[starlark(attribute)]
@@ -481,33 +488,33 @@ impl<'v> StarlarkValue<'v> for StrNsV {
 #[starlark_module]
 fn str_methods(builder: &mut MethodsBuilder) {
     fn lower(#[starlark(this)] this: &StrNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.lower", vec![]))
+        this.expr.call("str.lower", vec![])
     }
 
     fn upper(#[starlark(this)] this: &StrNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.upper", vec![]))
+        this.expr.call("str.upper", vec![])
     }
 
     fn strip(#[starlark(this)] this: &StrNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.strip", vec![]))
+        this.expr.call("str.strip", vec![])
     }
 
     /// Length in characters (code points).
     fn len(#[starlark(this)] this: &StrNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.len", vec![]))
+        this.expr.call("str.len", vec![])
     }
 
     /// Plain substring test, not a regular expression.
     fn contains<'v>(#[starlark(this)] this: &StrNsV, #[starlark(require = pos)] text: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.contains", vec![to_expr(text)?]))
+        this.expr.call("str.contains", vec![to_expr(text)?])
     }
 
     fn starts_with<'v>(#[starlark(this)] this: &StrNsV, #[starlark(require = pos)] prefix: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.starts_with", vec![to_expr(prefix)?]))
+        this.expr.call("str.starts_with", vec![to_expr(prefix)?])
     }
 
     fn ends_with<'v>(#[starlark(this)] this: &StrNsV, #[starlark(require = pos)] suffix: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.ends_with", vec![to_expr(suffix)?]))
+        this.expr.call("str.ends_with", vec![to_expr(suffix)?])
     }
 
     /// Replaces every occurrence of `old` with `new` (plain text).
@@ -516,7 +523,7 @@ fn str_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] old: Value<'v>,
         #[starlark(require = pos)] new: Value<'v>,
     ) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("str.replace", vec![to_expr(old)?, to_expr(new)?]))
+        this.expr.call("str.replace", vec![to_expr(old)?, to_expr(new)?])
     }
 
     /// Characters from `offset` (0-based), `length` of them or to the end.
@@ -529,12 +536,12 @@ fn str_methods(builder: &mut MethodsBuilder) {
             NoneOr::None => J::Null,
             NoneOr::Other(n) => json!(n),
         };
-        Ok(this.expr.call_with("str.slice", json!({ "offset": offset, "length": length })))
+        this.expr.call_with("str.slice", json!({ "offset": offset, "length": length }))
     }
 
     /// Parses dates with a strftime-style format, e.g. "%Y-%m-%d".
     fn to_date(#[starlark(this)] this: &StrNsV, #[starlark(require = pos)] format: &str) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call_with("str.to_date", json!({ "format": format })))
+        this.expr.call_with("str.to_date", json!({ "format": format }))
     }
 }
 
@@ -548,24 +555,24 @@ impl<'v> StarlarkValue<'v> for DtNsV {
 #[starlark_module]
 fn dt_methods(builder: &mut MethodsBuilder) {
     fn year(#[starlark(this)] this: &DtNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("dt.year", vec![]))
+        this.expr.call("dt.year", vec![])
     }
 
     fn month(#[starlark(this)] this: &DtNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("dt.month", vec![]))
+        this.expr.call("dt.month", vec![])
     }
 
     fn day(#[starlark(this)] this: &DtNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("dt.day", vec![]))
+        this.expr.call("dt.day", vec![])
     }
 
     /// Monday is 1, Sunday is 7 (ISO 8601).
     fn weekday(#[starlark(this)] this: &DtNsV) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call("dt.weekday", vec![]))
+        this.expr.call("dt.weekday", vec![])
     }
 
     fn strftime(#[starlark(this)] this: &DtNsV, #[starlark(require = pos)] format: &str) -> anyhow::Result<ExprV> {
-        Ok(this.expr.call_with("dt.strftime", json!({ "format": format })))
+        this.expr.call_with("dt.strftime", json!({ "format": format }))
     }
 }
 
@@ -605,7 +612,7 @@ fn when_then_methods(builder: &mut MethodsBuilder) {
     }
 
     fn otherwise<'v>(#[starlark(this)] this: &WhenThenV, #[starlark(require = pos)] value: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(ExprV::new(this.finish(to_expr(value)?)))
+        ExprV::new(this.finish(to_expr(value)?)?)
     }
 }
 
@@ -624,7 +631,7 @@ impl<'v> StarlarkValue<'v> for TableV {
 fn table_methods(builder: &mut MethodsBuilder) {
     /// Keeps the rows where `predicate` is true.
     fn filter<'v>(#[starlark(this)] this: &TableV, #[starlark(require = pos)] predicate: Value<'v>) -> anyhow::Result<TableV> {
-        Ok(TableV::new(json!({ "op": "filter", "input": this.plan(), "predicate": to_expr(predicate)? })))
+        TableV::new(json!({ "op": "filter", "input": this.plan(), "predicate": to_expr(predicate)? }))
     }
 
     /// The listed columns or expressions, in order. `name = expr` names one.
@@ -634,7 +641,7 @@ fn table_methods(builder: &mut MethodsBuilder) {
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
     ) -> anyhow::Result<TableV> {
         let exprs = to_named_exprs(&args.items, &kwargs)?;
-        Ok(TableV::new(json!({ "op": "select", "input": this.plan(), "exprs": exprs })))
+        TableV::new(json!({ "op": "select", "input": this.plan(), "exprs": exprs }))
     }
 
     /// Adds or replaces columns. `name = expr` names one.
@@ -644,7 +651,7 @@ fn table_methods(builder: &mut MethodsBuilder) {
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
     ) -> anyhow::Result<TableV> {
         let exprs = to_named_exprs(&args.items, &kwargs)?;
-        Ok(TableV::new(json!({ "op": "with_columns", "input": this.plan(), "exprs": exprs })))
+        TableV::new(json!({ "op": "with_columns", "input": this.plan(), "exprs": exprs }))
     }
 
     /// `rename({"old": "new"})` or `rename(old = "new")`.
@@ -658,11 +665,11 @@ fn table_methods(builder: &mut MethodsBuilder) {
             pairs.extend(m.into_iter().map(|(k, v)| json!([k, v])));
         }
         pairs.extend(kwargs.into_iter().map(|(k, v)| json!([k, v])));
-        Ok(TableV::new(json!({ "op": "rename", "input": this.plan(), "mapping": pairs })))
+        TableV::new(json!({ "op": "rename", "input": this.plan(), "mapping": pairs }))
     }
 
     fn drop<'v>(#[starlark(this)] this: &TableV, #[starlark(args)] names: UnpackTuple<&'v str>) -> anyhow::Result<TableV> {
-        Ok(TableV::new(json!({ "op": "drop", "input": this.plan(), "columns": names.items })))
+        TableV::new(json!({ "op": "drop", "input": this.plan(), "columns": names.items }))
     }
 
     /// Stable sort. `descending` is one bool, or one per key.
@@ -689,14 +696,14 @@ fn table_methods(builder: &mut MethodsBuilder) {
                 _ => bail!("`descending` must be a bool or a list of bools"),
             },
         };
-        Ok(TableV::new(json!({ "op": "sort", "input": this.plan(), "by": by, "descending": descending })))
+        TableV::new(json!({ "op": "sort", "input": this.plan(), "by": by, "descending": descending }))
     }
 
     fn limit(#[starlark(this)] this: &TableV, #[starlark(require = pos)] n: i32) -> anyhow::Result<TableV> {
         if n < 0 {
             bail!("limit() needs a count of 0 or more, not {n}");
         }
-        Ok(TableV::new(json!({ "op": "limit", "input": this.plan(), "n": n })))
+        TableV::new(json!({ "op": "limit", "input": this.plan(), "n": n }))
     }
 
     /// Removes duplicate rows, keeping order. With column names, rows are
@@ -711,7 +718,7 @@ fn table_methods(builder: &mut MethodsBuilder) {
             bail!("`keep` must be \"first\", \"last\" or \"none\", not {keep:?}");
         }
         let subset = if subset.items.is_empty() { J::Null } else { json!(subset.items) };
-        Ok(TableV::new(json!({ "op": "unique", "input": this.plan(), "subset": subset, "keep": keep })))
+        TableV::new(json!({ "op": "unique", "input": this.plan(), "subset": subset, "keep": keep }))
     }
 
     /// `how`: "inner", "left", "right", "full", "semi", "anti" or "cross".
@@ -740,10 +747,10 @@ fn table_methods(builder: &mut MethodsBuilder) {
         if left_on.len() != right_on.len() {
             bail!("`left_on` and `right_on` need the same number of keys");
         }
-        Ok(TableV::new(json!({
+        TableV::new(json!({
             "op": "join", "left": this.plan(), "right": other.plan(),
             "left_on": left_on, "right_on": right_on, "how": how, "suffix": suffix,
-        })))
+        }))
     }
 
     /// Groups rows by key columns, in order of first appearance. Follow with `.agg(...)`.
@@ -777,7 +784,7 @@ fn table_methods(builder: &mut MethodsBuilder) {
         let id = fns.len();
         fns.push(func);
         module.set_extra_value(eval.heap().alloc(AllocList(fns)));
-        Ok(TableV::new(json!({ "op": "map_rows", "input": this.plan(), "fn": id })))
+        TableV::new(json!({ "op": "map_rows", "input": this.plan(), "fn": id }))
     }
 }
 
@@ -797,7 +804,7 @@ fn group_by_methods(builder: &mut MethodsBuilder) {
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
     ) -> anyhow::Result<TableV> {
         let aggs = to_named_exprs(&args.items, &kwargs)?;
-        Ok(TableV::new(json!({ "op": "group_by", "input": (*this.input).clone(), "keys": this.keys, "aggs": aggs })))
+        TableV::new(json!({ "op": "group_by", "input": (*this.input).clone(), "keys": this.keys, "aggs": aggs }))
     }
 }
 
@@ -810,17 +817,17 @@ fn group_by_methods(builder: &mut MethodsBuilder) {
 pub(crate) fn table_globals(builder: &mut GlobalsBuilder) {
     /// A column, by name.
     fn col(#[starlark(require = pos)] name: &str) -> anyhow::Result<ExprV> {
-        Ok(ExprV::new(json!({ "col": name })))
+        ExprV::new(json!({ "col": name }))
     }
 
     /// A literal value.
     fn lit<'v>(#[starlark(require = pos)] value: Value<'v>) -> anyhow::Result<ExprV> {
-        Ok(ExprV::new(json!({ "lit": to_scalar(value)? })))
+        ExprV::new(json!({ "lit": to_scalar(value)? }))
     }
 
     /// The number of rows (in a group, inside `agg`).
     fn count() -> anyhow::Result<ExprV> {
-        Ok(ExprV::new(json!({ "fn": "count", "args": [] })))
+        ExprV::new(json!({ "fn": "count", "args": [] }))
     }
 
     /// `when(cond).then(value)`, then more `.when(...).then(...)`, then `.otherwise(value)`.
@@ -849,7 +856,7 @@ pub(crate) fn table_globals(builder: &mut GlobalsBuilder) {
             }
             out.push(json!({ "name": name, "values": values }));
         }
-        Ok(TableV::new(json!({ "op": "literal", "columns": out })))
+        TableV::new(json!({ "op": "literal", "columns": out }))
     }
 
     /// Runs a SQLite query. Each keyword argument is a table the query can use
@@ -862,7 +869,7 @@ pub(crate) fn table_globals(builder: &mut GlobalsBuilder) {
         for (name, v) in tables.iter() {
             named.insert(name.clone(), table_arg(*v, &format!("sql() table `{name}`"))?.plan());
         }
-        Ok(TableV::new(json!({ "op": "sql", "query": query, "tables": named })))
+        TableV::new(json!({ "op": "sql", "query": query, "tables": named }))
     }
 
     /// The rows of several tables, one after another.
@@ -875,6 +882,6 @@ pub(crate) fn table_globals(builder: &mut GlobalsBuilder) {
         if inputs.is_empty() {
             bail!("concat() needs at least one table");
         }
-        Ok(TableV::new(json!({ "op": "concat", "inputs": inputs })))
+        TableV::new(json!({ "op": "concat", "inputs": inputs }))
     }
 }

@@ -85,6 +85,31 @@ fn bare_table_result() {
 }
 
 #[test]
+fn deep_table_plans_and_expressions_are_errors() {
+    let plan = "def main(t, n):\n    for i in range(n):\n        t = t.limit(1)\n    return t\n";
+    assert_eq!(eval(plan, json!({ "tables": ["t"], "inputs": { "n": 99 } }))["ok"], true);
+    let j = eval(plan, json!({ "tables": ["t"], "inputs": { "n": 1000 } }));
+    assert_eq!(j["kind"], "runtime", "{j}");
+    assert!(j["error"].as_str().unwrap().contains("100 levels deep"), "{j}");
+
+    for expression in ["e + 1", "1 + e", "e.abs()", "when(e).then(1)"] {
+        let source = format!("def main(t):\n    e = col('x')\n    for i in range(1000):\n        e = {expression}\n    return t.select(e)\n");
+        let j = eval(&source, t_request());
+        assert_eq!(j["kind"], "runtime", "{j}");
+        assert!(j["error"].as_str().unwrap().contains("100 levels deep"), "{j}");
+    }
+}
+
+#[test]
+fn table_plans_count_towards_result_depth() {
+    let source = "def main(t, n):\n    for i in range(n):\n        t = [t]\n    return t\n";
+    assert_eq!(eval(source, json!({ "tables": ["t"], "inputs": { "n": 99 } }))["ok"], true);
+    let j = eval(source, json!({ "tables": ["t"], "inputs": { "n": 100 } }));
+    assert_eq!(j["kind"], "result", "{j}");
+    assert!(j["error"].as_str().unwrap().contains("100 levels deep"), "{j}");
+}
+
+#[test]
 fn tables_lists_only_real_tables() {
     let src = r#"
 def main(t: Table):

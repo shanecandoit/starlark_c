@@ -34,9 +34,20 @@ jobs:
       - name: cargo test --features table
         run: cargo test --locked --features table
 
+      - name: Install C development tools and LuaJIT (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential luajit
+
+      - name: Install LuaJIT (macOS)
+        if: runner.os == 'macOS'
+        run: brew install luajit
+
       - name: C smoke test
         if: runner.os != 'Windows'
         run: |
+          luajit -v
           tests/smoke.sh --locked
           tests/smoke.sh --locked --features table
 
@@ -47,13 +58,16 @@ jobs:
         with:
           msystem: UCRT64
           update: false
-          install: mingw-w64-ucrt-x86_64-gcc
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-luajit
           path-type: inherit
 
       - name: C smoke test (MinGW)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
+          luajit -v
           tests/smoke.sh --locked
           tests/smoke.sh --locked --features table
 
