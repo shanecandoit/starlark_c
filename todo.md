@@ -33,9 +33,11 @@ Table API is an optional Cargo feature, `table`.
       `-lsynchronization`).
 - [x] Fix the smoke test's platform-specific linker flags and exercise the
       LuaJIT example in CI.
-- [ ] Confirm a green CI run, including the static and shared C smoke tests
-      on Linux, macOS and Windows/MSYS2.
-- [ ] Tag `v0.2.0` once CI passes
+- [x] Confirm a [green CI run](https://github.com/shanecandoit/starlark_c/actions/runs/50416557189),
+      including the static and shared C smoke tests, Python, LuaJIT and both
+      feature configurations on Linux, macOS and Windows/MSYS2.
+- [x] Tag [v0.2.0](https://github.com/shanecandoit/starlark_c/tree/v0.2.0)
+      at the tested commit (`18dd530`) and push the tag.
 
 ## Next
 
@@ -52,16 +54,20 @@ Table API is an optional Cargo feature, `table`.
       Starlark heap limit.
 - [ ] Cap library dependency depth and exercise more failure paths, such as
       deep `load()` chains and concurrent evaluations.
+- [ ] Publish prebuilt release archives containing the C header and the
+      shared library (and static library for C hosts), for each supported
+      platform and feature configuration.
 
 ## In TestBench (not this repo)
 
-- [ ] After the tag: update and commit the submodule pointer in TestBenchGui.
+- [x] After the tag: update and commit the submodule pointer in TestBenchGui.
       `.gitmodules` and the original submodule pointer are already committed.
-- [ ] Drop the `vendor/*/target/` line from `.gitignore`: git never looks
+- [x] Drop the `vendor/*/target/` line from `.gitignore`: git never looks
       inside a submodule from the outer repo
-- [ ] spec.md §16 says the release build uses link-time optimization (about
-      5 minutes, about 8.6 MB). `cargo build` doesn't run LTO (see Next), so
-      fix that line and measure again
+- [x] Correct spec.md §16 and measure the MinGW Table API build with LTO
+      disabled. Rebuilding release dependencies took 4m23s, and the static C
+      smoke executable was 12.0 MiB (11.9 MiB larger than a minimal C program).
+      Measure the actual TestBench executable once it links the library.
 - [x] Consider `ffi.load` on the shared library. Keep static linking in
       TestBench to meet its single-executable packaging requirement.
 - [ ] When TestBench's CMake links the library, add a ctest there
